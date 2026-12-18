@@ -2235,16 +2235,26 @@ const app = createApp({
       reader.onload = () => {
         try {
           const wb = XLSX.read(reader.result, { type: 'array' });
-          let rows = null, headerIdx = -1;
+          // Header may be the English export (customer_name / salesrep) or the Chinese
+          // one (客户 / 销售代表). Pick whichever sheet carries a recognisable pair.
+          const HEAD_CUST = ['customer_name', '客户'];
+          const HEAD_REP = ['salesrep', '销售代表'];
+          const findCol = (row, names) => row.findIndex(h =>
+            names.includes(String(h == null ? '' : h).trim()));
+          let rows = null, headerIdx = -1, custCol = -1, repCol = -1;
           for (const name of wb.SheetNames) {
             const arr = XLSX.utils.sheet_to_json(wb.Sheets[name], { header: 1 });
-            const idx = arr.findIndex(r => Array.isArray(r) && r.includes('customer_name') && r.includes('salesrep'));
-            if (idx !== -1) { rows = arr; headerIdx = idx; break; }
+            const idx = arr.findIndex(r => Array.isArray(r) &&
+              findCol(r, HEAD_CUST) !== -1 && findCol(r, HEAD_REP) !== -1);
+            if (idx !== -1) {
+              rows = arr; headerIdx = idx;
+              custCol = findCol(arr[idx], HEAD_CUST);
+              repCol = findCol(arr[idx], HEAD_REP);
+              break;
+            }
           }
-          if (!rows) { alert(isZh ? '未找到含 customer_name / salesrep 表头的工作表' : 'No sheet found with customer_name / salesrep headers'); return; }
+          if (!rows) { alert(isZh ? '未找到含 customer_name/客户 与 salesrep/销售代表 表头的工作表' : 'No sheet found with customer_name/客户 and salesrep/销售代表 headers'); return; }
           const header = rows[headerIdx];
-          const custCol = header.indexOf('customer_name');
-          const repCol = header.indexOf('salesrep');
           // allCols holds every month column with its year; monthCols (2026 only) drives
           // member attribution, while allCols also feeds the year-over-year record.
           const allCols = [];
@@ -2274,6 +2284,17 @@ const app = createApp({
               if (d) allCols.push({ col: ci, year: d.y, month: d.m, quarter: Math.ceil(d.m / 3) });
             });
           }
+          // Format C: Chinese monthly columns, e.g. "10月净额 USD" or
+          // "12月净额 USD（截至12/17）". No year in the header — these exports are the
+          // current year, so the month columns are taken as 2026.
+          if (!allCols.length) {
+            header.forEach((h, ci) => {
+              const m = /^\s*(\d{1,2})\s*月.*净额/.exec(String(h == null ? '' : h).trim());
+              if (!m) return;
+              const mo = parseInt(m[1], 10);
+              if (mo >= 1 && mo <= 12) allCols.push({ col: ci, year: 2026, month: mo, quarter: Math.ceil(mo / 3) });
+            });
+          }
           // Only 2026 columns drive member attainment; 2025 is kept for the YoY record
           const monthCols = allCols.filter(c => c.year === 2026);
           if (!monthCols.length) { alert(isZh ? '未找到 2026 年月度收入列（支持 net_sales_usd-2601 编码列，或表头上方带日期的 net_sales_usd 列）' : 'No 2026 monthly revenue columns found (supports net_sales_usd-2601 style headers, or net_sales_usd columns with a date row above)'); return; }
@@ -2288,12 +2309,20 @@ const app = createApp({
           // non-B&H customers by month (2026), for the month-over-month module
           const othMonthly = new Array(12).fill(0);
           const othCust = new Map();
+          // A grand-total row counted as data would double every figure. These exports
+          // label it variously, and the Chinese one even fills its salesrep cell
+          // ("97 个客户"), so match the customer cell rather than relying on a blank rep.
+          const isTotalRow = name => /^\s*(total|grand\s*total|合\s*计|总\s*计|小\s*计)\s*[:：]?\s*$/i.test(name)
+            || /^applied filters/i.test(name);
           for (let i = headerIdx + 1; i < rows.length; i++) {
             const r = rows[i];
-            if (!r || !r[custCol] || !r[repCol]) continue;
-            const listedRep = String(r[repCol]).trim();
+            if (!r || !r[custCol]) continue;
+            if (isTotalRow(String(r[custCol]).trim())) continue;
+            // a row with no salesrep is real revenue — it still belongs in the company
+            // total, it just cannot be credited to anyone
+            const listedRep = r[repCol] ? String(r[repCol]).trim() : '';
             const ra = REP_REASSIGN.find(x => x.re.test(String(r[custCol])));
-            const rep = ra ? ra.rep : listedRep;
+            const rep = ra ? ra.rep : (listedRep || '(未分配 unassigned)');
             if (ra && ra.rep.toLowerCase() !== listedRep.toLowerCase()) {
               reassigned.push({ cust: String(r[custCol]).trim(), from: listedRep, to: ra.rep });
             }
@@ -2416,7 +2445,18 @@ const app = createApp({
           monthCols.forEach(mc => { others.monthly[mc.month - 1] = round2(othMonthly[mc.month - 1]); });
           // Rank by size, but also keep the biggest month-to-month swings — a customer can
           // move $80k in a month while sitting well outside the top accounts by total.
-          const scored = [...othCust.values()].map(c => {
+          // Merge onto what is already stored rather than replacing: a quarter-only export
+          // covers just its own months, and a wholesale replace would erase the rest of
+          // the year's customer detail.
+          const merged = new Map();
+          others.customers.forEach(c => merged.set(c.name, { name: c.name, rep: c.rep, m: [...c.m] }));
+          othCust.forEach((c, key) => {
+            const rec = merged.get(key) || { name: key, rep: c.rep, m: new Array(12).fill(0) };
+            if (c.rep) rec.rep = c.rep;
+            monthCols.forEach(mc => { rec.m[mc.month - 1] = c.m[mc.month - 1]; });
+            merged.set(key, rec);
+          });
+          const scored = [...merged.values()].map(c => {
             const m = c.m.map(round2);
             let swing = 0;
             for (let k = 1; k < 12; k++) swing = Math.max(swing, Math.abs(m[k] - m[k - 1]));
