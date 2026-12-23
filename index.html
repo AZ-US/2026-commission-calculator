@@ -2076,7 +2076,10 @@ const app = createApp({
     function loadState(state) {
       if (!state) return;
       if (state.lang) lang.value = state.lang;
-      if (state.activeTab) activeTab.value = state.activeTab;
+      // Which tab you are on is your own view, not shared data. Applying it from a remote
+      // snapshot drags every open page to whatever tab the last writer was on — which, with
+      // the dashboard holding the import controls, pulls you off mid-task.
+      if (state.activeTab && !applyingRemote) activeTab.value = state.activeTab;
       if (state.customAttainment) customAttainment.value = state.customAttainment;
       if (state.quarterlyWeights) state.quarterlyWeights.forEach((v, i) => quarterlyWeights[i] = v);
       if (Array.isArray(state.bhMonthly)) state.bhMonthly.forEach((v, i) => { if (i < 12) bhMonthly[i] = v || 0; });
@@ -2285,19 +2288,31 @@ const app = createApp({
             });
           }
           // Format C: Chinese monthly columns, e.g. "10月净额 USD" or
-          // "12月净额 USD（截至12/17）". No year in the header — these exports are the
-          // current year, so the month columns are taken as 2026.
+          // "12月净额 USD（截至12/21）" — the cut-off date in the header moves with each
+          // export. The header carries no year, so take it from the file name
+          // ("2026年10月至11月客户销售明细.xlsx"); a file from another year then fails the
+          // 2026 check below instead of silently overwriting this year's figures.
           if (!allCols.length) {
+            const fy = /(20\d{2})\s*年/.exec(file.name) || /(20\d{2})/.exec(file.name);
+            const year = fy ? parseInt(fy[1], 10) : 2026;
             header.forEach((h, ci) => {
               const m = /^\s*(\d{1,2})\s*月.*净额/.exec(String(h == null ? '' : h).trim());
               if (!m) return;
               const mo = parseInt(m[1], 10);
-              if (mo >= 1 && mo <= 12) allCols.push({ col: ci, year: 2026, month: mo, quarter: Math.ceil(mo / 3) });
+              if (mo >= 1 && mo <= 12) allCols.push({ col: ci, year, month: mo, quarter: Math.ceil(mo / 3) });
             });
           }
           // Only 2026 columns drive member attainment; 2025 is kept for the YoY record
           const monthCols = allCols.filter(c => c.year === 2026);
-          if (!monthCols.length) { alert(isZh ? '未找到 2026 年月度收入列（支持 net_sales_usd-2601 编码列，或表头上方带日期的 net_sales_usd 列）' : 'No 2026 monthly revenue columns found (supports net_sales_usd-2601 style headers, or net_sales_usd columns with a date row above)'); return; }
+          if (!monthCols.length) {
+            const yrs = [...new Set(allCols.map(c => c.year))].sort();
+            alert(yrs.length
+              ? (isZh ? `这份文件的数据是 ${yrs.join('、')} 年的，本计算器只统计 2026 年，已取消导入。\n（中文格式的年份取自文件名，如「2026年…客户销售明细.xlsx」）`
+                      : `This file holds ${yrs.join(', ')} data; this calculator only tracks 2026, so nothing was imported.\n(For the Chinese layout the year comes from the file name, e.g. "2026年…客户销售明细.xlsx")`)
+              : (isZh ? '未找到 2026 年月度收入列（支持 net_sales_usd-2601 编码列、表头上方带日期的 net_sales_usd 列，或「10月净额 USD」中文列）'
+                      : 'No 2026 monthly revenue columns found (supports net_sales_usd-2601 headers, net_sales_usd columns with a date row above, or Chinese "10月净额 USD" columns)'));
+            return;
+          }
           const quartersInFile = [...new Set(monthCols.map(c => c.quarter))].sort();
           const prevCols = allCols.filter(c => c.year === 2025);
 
