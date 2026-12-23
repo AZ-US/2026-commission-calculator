@@ -946,6 +946,9 @@ tr:hover td { background: #f8f9fa; }
         </div>
         <p style="font-size:12.5px;color:#3c4043;line-height:1.7;margin-bottom:12px">
           {{ t('B&H 以外的全部客户，按月看环比。B&H 波动极大（单月相差数倍），把它拆出来后剩下的业务节奏才看得清。客户明细取金额最大的 40 家（覆盖全部有意义的变动），导入原始数据时自动生成。', 'Every customer except B&H, month over month. B&H swings by multiples from month to month, so separating it out is what makes the rest of the book readable. Customer detail covers the 40 largest accounts — enough for every meaningful mover — and is generated on raw-data import.') }}
+          <span v-if="yoy.partialMonth" style="color:#e67700;font-weight:600">
+            {{ t('　⚠️ ' + yoy.partialMonth + ' 月数据截至 ' + yoy.asOf + '，尚未走完，自动分析月份已跳过它。', ' ⚠️ Month ' + yoy.partialMonth + ' runs only to ' + yoy.asOf + '; the auto month skips it.') }}
+          </span>
         </p>
 
         <div style="overflow-x:auto">
@@ -1085,7 +1088,10 @@ tr:hover td { background: #f8f9fa; }
           </span>
         </div>
         <p style="font-size:12.5px;color:#3c4043;line-height:1.7;margin-bottom:12px">
-          {{ t('导入原始数据时自动抓取 2025、2026 两年的月度收入。「统计截至」用于剔除尚未走完的当月 —— 最新一个月往往只有几天数据，计入会大幅拉低同比。', 'Both 2025 and 2026 monthly revenue are captured on raw-data import. Use "Through" to exclude a month still in progress — the newest month in an export often holds only a few days and would drag the comparison down badly.') }}
+          {{ t('导入原始数据时自动抓取 2025、2026 两年的月度收入。「统计截至」用于剔除尚未走完的当月 —— 拿半个月去比完整的一个月，同比会被严重拉低。', 'Both 2025 and 2026 monthly revenue are captured on raw-data import. Use "Through" to exclude a month still in progress — weighing half a month against a whole one drags the comparison down badly.') }}
+          <span v-if="yoy.partialMonth" style="color:#e67700;font-weight:600">
+            {{ t('　⚠️ ' + yoy.partialMonth + ' 月数据截至 ' + yoy.asOf + '，尚未走完，已自动排除在对比区间外。', ' ⚠️ Month ' + yoy.partialMonth + ' runs only to ' + yoy.asOf + ' and is left out of the comparison.') }}
+          </span>
         </p>
 
         <!-- headline tiles -->
@@ -1832,8 +1838,14 @@ const app = createApp({
     // Company and B&H revenue by month for 2025 and 2026. `through` is the last month
     // counted in the comparable subtotal — the newest month in an export is usually
     // partial, and including it would understate the YoY badly.
+    // partialMonth / asOf record a month the export itself flags as still running, e.g.
+    // a column headed "12月净额 USD（截至12/21）". Guessing from the amount only catches a
+    // month a few days in; three weeks in it looks like an ordinary month and would be
+    // compared against a full one.
     const yoy = reactive({
       through: 0,
+      partialMonth: 0,
+      asOf: '',
       company2025: new Array(12).fill(0),
       company2026: new Array(12).fill(0),
       bh2025: new Array(12).fill(0),
@@ -1843,18 +1855,22 @@ const app = createApp({
       return arr.reduce((s, v, i) => s + (i < upto ? (v || 0) : 0), 0);
     }
     function yoyDelta(a, b) { return !a ? null : (b - a) / a; }
-    const yoyThrough = computed(() => {
-      if (yoy.through >= 1 && yoy.through <= 12) return yoy.through;
-      // Auto: last month with 2026 data, but walk back past a trailing month that is
-      // obviously mid-flight. An export pulled on the 3rd carries ~3 days of that month,
-      // and counting it would drag the whole comparison down.
-      const vals = yoy.company2026.filter(v => v > 0);
+    // Last complete month in a monthly series: drop the month the export flagged as
+    // still running, then fall back to dropping one that is obviously mid-flight for
+    // exports that carry no such flag.
+    function lastFullMonth(series) {
+      const vals = series.filter(v => v > 0);
       if (!vals.length) return 0;
+      let last = series.reduce((l, v, i) => (v ? i + 1 : l), 0);
+      if (yoy.partialMonth && last === yoy.partialMonth) last--;
       const sorted = [...vals].sort((a, b) => a - b);
       const median = sorted[Math.floor(sorted.length / 2)];
-      let last = yoy.company2026.reduce((l, v, i) => (v ? i + 1 : l), 0);
-      while (last > 1 && yoy.company2026[last - 1] < median * 0.3) last--;
+      while (last > 1 && series[last - 1] < median * 0.3) last--;
       return last;
+    }
+    const yoyThrough = computed(() => {
+      if (yoy.through >= 1 && yoy.through <= 12) return yoy.through;
+      return lastFullMonth(yoy.company2026);
     });
     const yoyCompare = computed(() => {
       const n = yoyThrough.value;
@@ -1883,13 +1899,7 @@ const app = createApp({
     }
     const othersLastMonth = computed(() => {
       if (others.month >= 1 && others.month <= 12) return others.month;
-      const vals = others.monthly.filter(v => v > 0);
-      if (!vals.length) return 0;
-      const sorted = [...vals].sort((a, b) => a - b);
-      const median = sorted[Math.floor(sorted.length / 2)];
-      let last = others.monthly.reduce((l, v, i) => (v ? i + 1 : l), 0);
-      while (last > 1 && others.monthly[last - 1] < median * 0.3) last--;
-      return last;
+      return lastFullMonth(others.monthly);
     });
     const othersYtd = computed(() => {
       const n = othersLastMonth.value;
@@ -2085,6 +2095,8 @@ const app = createApp({
       if (Array.isArray(state.bhMonthly)) state.bhMonthly.forEach((v, i) => { if (i < 12) bhMonthly[i] = v || 0; });
       if (state.yoy) {
         if (typeof state.yoy.through === 'number') yoy.through = state.yoy.through;
+        if (typeof state.yoy.partialMonth === 'number') yoy.partialMonth = state.yoy.partialMonth;
+        if (typeof state.yoy.asOf === 'string') yoy.asOf = state.yoy.asOf;
         MONTH_KEYS.forEach(k => {
           if (Array.isArray(state.yoy[k])) state.yoy[k].forEach((v, i) => { if (i < 12) yoy[k][i] = v || 0; });
         });
@@ -2261,6 +2273,7 @@ const app = createApp({
           // allCols holds every month column with its year; monthCols (2026 only) drives
           // member attribution, while allCols also feeds the year-over-year record.
           const allCols = [];
+          let partialFlag = null;   // set when a column header says the month is still running
           // Format A: column header carries the month code, e.g. "net_sales_usd-2601"
           header.forEach((h, ci) => {
             const m = /^net_sales_usd-(\d{2})(\d{2})$/.exec(String(h == null ? '' : h).trim());
@@ -2296,10 +2309,16 @@ const app = createApp({
             const fy = /(20\d{2})\s*年/.exec(file.name) || /(20\d{2})/.exec(file.name);
             const year = fy ? parseInt(fy[1], 10) : 2026;
             header.forEach((h, ci) => {
-              const m = /^\s*(\d{1,2})\s*月.*净额/.exec(String(h == null ? '' : h).trim());
+              const txt = String(h == null ? '' : h).trim();
+              const m = /^\s*(\d{1,2})\s*月.*净额/.exec(txt);
               if (!m) return;
               const mo = parseInt(m[1], 10);
-              if (mo >= 1 && mo <= 12) allCols.push({ col: ci, year, month: mo, quarter: Math.ceil(mo / 3) });
+              if (mo < 1 || mo > 12) return;
+              allCols.push({ col: ci, year, month: mo, quarter: Math.ceil(mo / 3) });
+              // "（截至12/21）" marks a month still in progress — remember it so the
+              // comparison modules leave it out instead of weighing it against a full one
+              const asOf = /截至\s*([0-9]{1,2}\s*[\/\-月]\s*[0-9]{1,2})/.exec(txt);
+              if (asOf && year === 2026) { partialFlag = { month: mo, asOf: asOf[1].replace(/\s/g, '') }; }
             });
           }
           // Only 2026 columns drive member attainment; 2025 is kept for the YoY record
@@ -2451,6 +2470,10 @@ const app = createApp({
           monthCols.forEach(mc => { bhMonthly[mc.month - 1] = round2(bhByMonth[mc.month - 1]); });
           // Year-over-year record, likewise limited to the months present in the file
           monthCols.forEach(mc => { yoy.company2026[mc.month - 1] = round2(co26[mc.month - 1]); });
+          // Carry the in-progress-month flag from this export; clear a stale one once the
+          // month it referred to arrives complete.
+          if (partialFlag) { yoy.partialMonth = partialFlag.month; yoy.asOf = partialFlag.asOf; }
+          else if (yoy.partialMonth && monthCols.some(mc => mc.month === yoy.partialMonth)) { yoy.partialMonth = 0; yoy.asOf = ''; }
           prevCols.forEach(pc => {
             yoy.company2025[pc.month - 1] = round2(co25[pc.month - 1]);
             yoy.bh2025[pc.month - 1] = round2(bh25[pc.month - 1]);
@@ -2568,6 +2591,8 @@ const app = createApp({
       defaultWeights().forEach((v, i) => quarterlyWeights[i] = v);
       bhMonthly.forEach((_, i) => bhMonthly[i] = 0);
       yoy.through = 0;
+      yoy.partialMonth = 0;
+      yoy.asOf = '';
       MONTH_KEYS.forEach(k => yoy[k].forEach((_, i) => yoy[k][i] = 0));
       others.month = 0;
       others.monthly.forEach((_, i) => others.monthly[i] = 0);
